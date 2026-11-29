@@ -94,12 +94,13 @@ class WiLoR(pl.LightningModule):
 
         return optimizer, optimizer_disc
 
-    def forward_step(self, batch: Dict, train: bool = False) -> Dict:
+    def forward_step(self, batch: Dict, train: bool = False, output_mano: bool = True) -> Dict:
         """
         Run a forward step of the network
         Args:
             batch (Dict): Dictionary containing batch data
             train (bool): Flag indicating whether it is training or validation mode
+            output_mano (bool): Also run MANO to output vertices and 3D/2D keypoints
         Returns:
             Dict: Dictionary containing the regression output
         """
@@ -138,6 +139,9 @@ class WiLoR(pl.LightningModule):
                                   2*focal_length[:, 0]/(self.cfg.MODEL.IMAGE_SIZE * pred_cam[:, 0] +1e-9)],dim=-1)
         output['pred_cam_t'] = pred_cam_t
         output['focal_length'] = focal_length
+
+        if not output_mano:
+            return output
 
         # Compute model vertices, joints and the projected joints
         pred_mano_params['global_orient'] = pred_mano_params['global_orient'].reshape(batch_size, -1, 3, 3)
@@ -269,15 +273,16 @@ class WiLoR(pl.LightningModule):
 
         return predictions
 
-    def forward(self, batch: Dict) -> Dict:
+    def forward(self, batch: Dict, output_mano: bool = True) -> Dict:
         """
         Run a forward step of the network in val mode
         Args:
             batch (Dict): Dictionary containing batch data
+            output_mano (bool): Also run MANO to output vertices and 3D/2D keypoints
         Returns:
             Dict: Dictionary containing the regression output
         """
-        return self.forward_step(batch, train=False)
+        return self.forward_step(batch, train=False, output_mano=output_mano)
 
     def training_step_discriminator(self, batch: Dict,
                                     hand_pose: torch.Tensor,

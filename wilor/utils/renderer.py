@@ -342,11 +342,21 @@ class Renderer:
             render_res=[256, 256],
             focal_length=None,
             is_right=None,
+            renderer=None,
         ):
+        """
+        Render several hand meshes into one RGBA image.
 
-        renderer = pyrender.OffscreenRenderer(viewport_width=render_res[0],
-                                              viewport_height=render_res[1],
-                                              point_size=1.0)
+        Args:
+            mesh_base_color: One RGB colour for all meshes, or one colour per mesh (N, 3).
+            renderer: Optional pyrender.OffscreenRenderer of size ``render_res`` to reuse;
+                created (and deleted) per call when None.
+        """
+        own_renderer = renderer is None
+        if own_renderer:
+            renderer = pyrender.OffscreenRenderer(viewport_width=render_res[0],
+                                                  viewport_height=render_res[1],
+                                                  point_size=1.0)
         # material = pyrender.MetallicRoughnessMaterial(
         #     metallicFactor=0.0,
         #     alphaMode='OPAQUE',
@@ -355,7 +365,13 @@ class Renderer:
         if is_right is None:
             is_right = [1 for _ in range(len(vertices))]
 
-        mesh_list = [pyrender.Mesh.from_trimesh(self.vertices_to_trimesh(vvv, ttt.copy(), mesh_base_color, rot_axis, rot_angle, is_right=sss)) for vvv,ttt,sss in zip(vertices, cam_t, is_right)]
+        colors = np.asarray(mesh_base_color, dtype=np.float64)
+        if colors.ndim == 1:
+            colors = np.broadcast_to(colors, (len(vertices), colors.shape[0]))
+        assert len(colors) == len(vertices), "Need one colour per mesh"
+
+        mesh_list = [pyrender.Mesh.from_trimesh(self.vertices_to_trimesh(vvv, ttt.copy(), tuple(ccc), rot_axis, rot_angle, is_right=sss))
+                     for vvv, ttt, ccc, sss in zip(vertices, cam_t, colors, is_right)]
 
         scene = pyrender.Scene(bg_color=[*scene_bg_color, 0.0],
                                ambient_light=(0.3, 0.3, 0.3))
@@ -381,7 +397,8 @@ class Renderer:
 
         color, rend_depth = renderer.render(scene, flags=pyrender.RenderFlags.RGBA)
         color = color.astype(np.float32) / 255.0
-        renderer.delete()
+        if own_renderer:
+            renderer.delete()
 
         return color
 

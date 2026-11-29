@@ -32,6 +32,19 @@ def expand_to_aspect_ratio(input_shape, target_aspect_ratio=None):
         breakpoint()
     return np.array([w_new, h_new])
 
+def expand_to_aspect_ratio_batch(shapes, target_aspect_ratio=None):
+    """Vectorised `expand_to_aspect_ratio` for an (N, 2) array of (w, h) box shapes."""
+    shapes = np.asarray(shapes, dtype=np.float32)
+    if target_aspect_ratio is None:
+        return shapes
+
+    w_t, h_t = target_aspect_ratio
+    w, h = shapes[:, 0], shapes[:, 1]
+    expand_h = h / w < h_t / w_t
+    h_new = np.where(expand_h, np.maximum(w * h_t / w_t, h), h)
+    w_new = np.where(expand_h, w, np.maximum(h * w_t / h_t, w))
+    return np.stack([w_new, h_new], axis=1)
+
 def do_augmentation(aug_config: CfgNode) -> Tuple:
     """
     Compute random augmentation parameters.
