@@ -1,3 +1,17 @@
+> **Fork note (signrefine).** Adds `process.py`: batched WiLoR inference over a video or image
+> directory, saving every detected hand (MANO params, cameras, 2D/3D joints, boxes) to one HDF5
+> file. Schema and conventions are documented at the top of `process.py`.
+>
+> ```bash
+> python process.py -i video.mp4 -o wilor_hands.h5 \
+>     [--checkpoint ... --cfg ... --detector ... --mano_data_dir ...] [--viz_dir viz/] [--fast]
+> python process.py -i video.mp4 -o wilor_hands.h5 --viz_only --viz_dir viz/   # render saved output
+> ```
+> Hands are detected per frame; there is no tracking across frames. Library additions:
+> multi-image `ViTDetDataset` (`img_idx`), `load_wilor(config_only=..., mano_data_dir=...)`,
+> `WiLoR.forward(output_mano=False)`, `expand_to_aspect_ratio_batch`, and per-mesh colours /
+> renderer reuse in `Renderer.render_rgba_multiple`. Based on the Surrey `WiLoR-alex` fork.
+
 <div align="center">
 
 # WiLoR: End-to-end 3D hand localization and reconstruction in-the-wild
