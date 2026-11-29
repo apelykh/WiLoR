@@ -3,6 +3,12 @@ Run WiLoR on a video (or image directory) and store all hand reconstructions in 
 
     python process.py -i video.mp4 -o wilor_hands.h5
     python process.py -i video.mp4 -o wilor_hands.h5 --viz_only --viz_dir viz/
+    # many videos, models loaded once; output written next to each video:
+    python process.py -i a.mp4 b.mp4 --output_name wilor_hands.h5 --skip_existing
+    python process.py --input_list scenes.json --root /data --suffix wan_data/src_video.mp4
+
+Inference runs under fp16 autocast by default (~2.8x faster model, joints within ~0.2 px of
+fp32); pass --fp32 to disable.
 
 Hands are detected independently per frame (YOLO, handedness = detector class); there is no
 tracking or identity association across frames.
@@ -10,7 +16,7 @@ tracking or identity association across frames.
 Output schema (version 2.0)
 ---------------------------
 attrs:    video_name, fps, num_frames, resolution (w, h), focal_length, img_size, bbox_shape,
-          rescale_factor, num_betas, schema_version
+          rescale_factor, num_betas, precision (fp16-autocast | fp32 | fast), schema_version
 datasets (Nd = number of detections, sorted by frame):
     right      [Nd]          bool, True = right hand
     img_idx    [Nd]          int32, frame index of each detection
@@ -25,11 +31,13 @@ Full-image camera translation: ``cam_crop_to_full(cam, box_center, box_size, img
 focal_length / img_size * max(w, h))``; mirror x of vertices/joints for left hands.
 
 Changes from 1.0: ``kpts_2d`` was in crop-normalised coordinates (and wrong for left hands);
-``fps`` is a float (was truncated to int).
+``fps`` is a float (was truncated to int); ``precision`` added.
 """
 
 import argparse
+import json
 import os
+import traceback
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
 
@@ -61,6 +69,7 @@ SCHEMA_META = {
     "bbox_shape": tuple,
     "rescale_factor": float,
     "num_betas": int,
+    "precision": str,
     "schema_version": str,
 }
 SCHEMA_DATA = {
@@ -193,8 +202,14 @@ def process_single_video(
     img_batch_size: int = 16,
     det_batch_size: int = 32,
     fast: bool = False,
+    amp: bool = True,
 ) -> Dict:
+    """Detect and reconstruct all hands of one video / image directory (models preloaded).
+
+    ``amp``: run WiLoR under fp16 autocast (CUDA only); ignored with ``fast`` (already fp16).
+    """
     path = Path(video_or_dir_path).resolve()
+    amp = amp and not fast and device.type == "cuda"
     fps, approx_frames = frame_source_info(path)
 
     meta = {
@@ -205,6 +220,7 @@ def process_single_video(
         "bbox_shape": tuple(model_cfg.MODEL.get("BBOX_SHAPE", None) or ()),
         "rescale_factor": rescale_factor,
         "num_betas": int(model.mano.num_betas),
+        "precision": "fast" if fast else ("fp16-autocast" if amp else "fp32"),
     }
 
     chunks = {k: [] for k in ("right", "img_idx", "bboxes", "cam", "kpts_3d",
@@ -237,7 +253,8 @@ def process_single_video(
                                              shuffle=False, num_workers=0)
         for batch in loader:
             batch = recursive_to(batch, device)
-            out = model(batch, output_mano=True)
+            with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
+                out = model(batch, output_mano=True)
             pred_cam = out["pred_cam"].float().clone()
             pred_cam[:, 1] *= 2 * batch["right"].float() - 1  # un-flip tx for left hands
             params = out["pred_mano_params"]
@@ -384,11 +401,49 @@ def visualize_output(output: Dict, video_or_dir_path: str, viz_dir: str, model_c
 # CLI
 # ---------------------------------------------------------------------------
 
+def collect_inputs(args) -> List[Tuple[str, Path]]:
+    """(entry, path) for inputs from -i and/or --input_list (txt, one per line, or JSON list);
+    path = --root (for relative entries) / entry / --suffix."""
+    entries = list(args.vid_or_img_dir or [])
+    if args.input_list:
+        text = Path(args.input_list).read_text()
+        entries += json.loads(text) if args.input_list.endswith(".json") else \
+            [line.strip() for line in text.splitlines() if line.strip() and not line.startswith("#")]
+    paths = []
+    for e in entries:
+        p = Path(args.root) / e if args.root and not os.path.isabs(e) else Path(e)
+        paths.append((e, p / args.suffix if args.suffix else p))
+    return paths
+
+
+def output_path_for(entry: str, input_path: Path, args) -> Path:
+    """-o; else <output_dir>/<entry>[/<suffix dir>]/<output_name> (entry made relative);
+    else next to the input (inside it for image directories)."""
+    if args.output_path:
+        return Path(args.output_path)
+    if args.output_dir:
+        rel = Path(entry.lstrip("/")) / (args.suffix or "")
+        rel = rel if input_path.is_dir() else rel.parent
+        return Path(args.output_dir) / rel / args.output_name
+    base = input_path if input_path.is_dir() else input_path.parent
+    return base / args.output_name
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Run WiLoR on a video and save hands to HDF5")
-    parser.add_argument("--vid_or_img_dir", "-i", required=True, help="Input video or image directory")
-    parser.add_argument("--output_path", "-o", required=True, help="Output .h5 file")
-    parser.add_argument("--viz_dir", "-v", default=None, help="Save rendered overlays here")
+    parser = argparse.ArgumentParser(description="Run WiLoR on videos and save hands to HDF5")
+    parser.add_argument("--vid_or_img_dir", "-i", nargs="+", help="Input video(s) or image directories")
+    parser.add_argument("--input_list", help="Text (one path per line) or JSON list of inputs")
+    parser.add_argument("--root", help="Prefix for relative entries of -i / --input_list")
+    parser.add_argument("--suffix", help="Appended to every input entry, e.g. wan_data/src_video.mp4")
+    parser.add_argument("--output_path", "-o",
+                        help="Output .h5 (single input only); default: <video dir>/<output_name>")
+    parser.add_argument("--output_dir",
+                        help="Write outputs under this dir, mirroring the input entries")
+    parser.add_argument("--output_name", default="wilor_hands.h5",
+                        help="File name of the output next to each input (when -o is not given)")
+    parser.add_argument("--skip_existing", action="store_true", help="Skip inputs whose output exists")
+    parser.add_argument("--viz_dir", "-v", default=None,
+                        help="Save rendered overlays here (single input only)")
     parser.add_argument("--viz_only", "-z", action="store_true",
                         help="Only visualise an existing output file (needs --viz_dir)")
     parser.add_argument("--checkpoint", default="./pretrained_models/wilor_final.ckpt")
@@ -399,28 +454,60 @@ def main():
     parser.add_argument("--det_conf", type=float, default=0.3, help="Hand detector confidence threshold")
     parser.add_argument("--img_batch_size", type=int, default=16, help="Frames per detection batch")
     parser.add_argument("--det_batch_size", type=int, default=32, help="Hands per WiLoR forward pass")
+    parser.add_argument("--fp32", action="store_true", help="Disable fp16 autocast")
     parser.add_argument("--fast", action="store_true",
-                        help="FP16 + ViT block dropping (faster, ~2-3 px different joints)")
+                        help="FP16 weights + ViT block dropping (faster, ~2-3 px different joints)")
     args = parser.parse_args()
+
+    inputs = collect_inputs(args)
+    if not inputs:
+        parser.error("no inputs (use -i and/or --input_list)")
+    if len(inputs) > 1 and (args.output_path or args.viz_dir):
+        parser.error("-o and --viz_dir need a single input")
 
     device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
     if args.viz_only:
-        assert args.viz_dir, "--viz_only needs --viz_dir"
+        if not args.viz_dir:
+            parser.error("--viz_only needs --viz_dir")
         model_cfg = load_wilor(args.checkpoint, args.cfg, config_only=True,
                                mano_data_dir=args.mano_data_dir)
-        output = load_output(args.output_path)
-    else:
-        model, model_cfg, detector = load_models(args.checkpoint, args.cfg, args.detector,
-                                                 args.mano_data_dir, device, fast=args.fast)
-        output = process_single_video(args.vid_or_img_dir, model, model_cfg, detector, device,
-                                      rescale_factor=args.rescale_factor, det_conf=args.det_conf,
-                                      img_batch_size=args.img_batch_size,
-                                      det_batch_size=args.det_batch_size, fast=args.fast)
-        save_output(output, args.output_path)
+        entry, path = inputs[0]
+        visualize_output(load_output(str(output_path_for(entry, path, args))), str(path),
+                         args.viz_dir, model_cfg, args.mano_data_dir, device)
+        return
 
-    if args.viz_dir:
-        visualize_output(output, args.vid_or_img_dir, args.viz_dir, model_cfg,
-                         args.mano_data_dir, device)
+    todo = [(e, p) for e, p in inputs
+            if not (args.skip_existing and output_path_for(e, p, args).exists())]
+    print(f"{len(todo)}/{len(inputs)} inputs to process")
+    if not todo:
+        return
+    model, model_cfg, detector = load_models(args.checkpoint, args.cfg, args.detector,
+                                             args.mano_data_dir, device, fast=args.fast)
+    failed = []
+    for entry, path in tqdm(todo, desc="Videos", disable=len(todo) == 1):
+        out_path = output_path_for(entry, path, args)
+        try:
+            output = process_single_video(str(path), model, model_cfg, detector, device,
+                                          rescale_factor=args.rescale_factor, det_conf=args.det_conf,
+                                          img_batch_size=args.img_batch_size,
+                                          det_batch_size=args.det_batch_size,
+                                          fast=args.fast, amp=not args.fp32)
+            tmp_path = out_path.with_name(out_path.name + ".tmp")
+            save_output(output, str(tmp_path))
+            os.replace(tmp_path, out_path)  # never leave a partial file behind
+        except Exception:
+            failed.append(path)
+            print(f"[!] Failed: {path}")
+            traceback.print_exc()
+            continue
+        if args.viz_dir:
+            visualize_output(output, str(path), args.viz_dir, model_cfg, args.mano_data_dir, device)
+
+    print(f"Done: {len(todo) - len(failed)} ok, {len(failed)} failed")
+    for p in failed:
+        print(f"  failed: {p}")
+    if failed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -6,7 +6,10 @@
 > python process.py -i video.mp4 -o wilor_hands.h5 \
 >     [--checkpoint ... --cfg ... --detector ... --mano_data_dir ...] [--viz_dir viz/] [--fast]
 > python process.py -i video.mp4 -o wilor_hands.h5 --viz_only --viz_dir viz/   # render saved output
+> # many videos, models loaded once, resumable (output next to each video or under --output_dir):
+> python process.py --input_list scenes.json --root /data --suffix wan_data/src_video.mp4 --skip_existing
 > ```
+> Inference uses fp16 autocast by default (~2x end-to-end, joints within ~0.2 px of `--fp32`).
 > Hands are detected per frame; there is no tracking across frames. Library additions:
 > multi-image `ViTDetDataset` (`img_idx`), `load_wilor(config_only=..., mano_data_dir=...)`,
 > `WiLoR.forward(output_mano=False)`, `expand_to_aspect_ratio_batch`, and per-mesh colours /
